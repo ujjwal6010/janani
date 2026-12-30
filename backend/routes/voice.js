@@ -138,19 +138,36 @@ async function sarvamTranslate(text, sourceLanguageCode, targetLanguageCode) {
 }
 
 async function queryPythonRag(englishQuery, userPhone, userEmail) {
-  const response = await axios.post(
-    'http://localhost:8000/ask',
-    {
-      query: englishQuery,
-      language_code: 'en-IN',
-      user_phone: userPhone || '',
-      user_email: userEmail || '',
-      source: 'voice_call',
-    },
-    { timeout: 120000 }
-  );
+  // Retry up to 2 times with shorter timeout — if Python RAG is still starting,
+  // we get a fast 503 instead of hanging for 120s
+  const MAX_RETRIES = 2;
+  const RETRY_DELAY_MS = 3000;
 
-  return response.data.english_answer || response.data.localized_answer || 'Please consult your doctor for support.';
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
+    try {
+      const response = await axios.post(
+        'http://localhost:8000/ask',
+        {
+          query: englishQuery,
+          language_code: 'en-IN',
+          user_phone: userPhone || '',
+          user_email: userEmail || '',
+          source: 'voice_call',
+        },
+        { timeout: 30000 }
+      );
+
+      return response.data.english_answer || response.data.localized_answer || 'Please consult your doctor for support.';
+    } catch (err) {
+      const status = err?.response?.status;
+      if (status === 503 && attempt < MAX_RETRIES) {
+        console.log(`[voice] Python RAG returned 503 (still initializing), retrying in ${RETRY_DELAY_MS}ms (attempt ${attempt + 1}/${MAX_RETRIES})...`);
+        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+      } else {
+        throw err;
+      }
+    }
+  }
 }
 
 function splitTextIntoChunks(text, maxLen = 490) {
@@ -350,6 +367,8 @@ router.post('/trigger', async (req, res) => {
       statusCallbackMethod: 'POST',
     });
 
+    console.log(`[voice] ✅ Twilio call created: SID=${call.sid}, to=${MY_PHONE_NUMBER}, from=${TWILIO_PHONE_NUMBER}`);
+
     // Link this callSid to the logged-in user's identity
     if (user_email || user_phone) {
       callUserIdentity.set(call.sid, { email: user_email || '', phone: user_phone || '' });
@@ -363,7 +382,10 @@ router.post('/trigger', async (req, res) => {
       callSid: call.sid,
     });
   } catch (error) {
-    return res.status(500).json({ message: 'Failed to initiate call', error: error.message });
+    const twilioCode = error.code || '';
+    const twilioMoreInfo = error.moreInfo || '';
+    console.error(`[voice] ❌ TRIGGER FAILED: ${error.message} | Twilio code: ${twilioCode} | Info: ${twilioMoreInfo}`);
+    return res.status(500).json({ message: 'Failed to initiate call', error: error.message, twilioCode, twilioMoreInfo });
   }
 });
 
@@ -606,9 +628,12 @@ async function processVoicePipeline({ RecordingUrl, CallSid, From, To, Direction
       });
     }
   } catch (error) {
-    const errMsg = error?.response?.data
-      ? `HTTP ${error.response.status}: ${JSON.stringify(error.response.data).slice(0, 200)}`
-      : error.message;
+    let errMsg;
+    if (error?.response?.data) {
+      errMsg = `HTTP ${error.response.status}: ${JSON.stringify(error.response.data).slice(0, 300)}`;
+    } else {
+      errMsg = `${error.message || '(empty message)'} | code=${error.code || 'none'} | errno=${error.errno || 'none'}`;
+    }
     console.error(`[voice] [${CallSid}] ❌ PIPELINE FAILED at step "${pipelineStep}": ${errMsg}`);
 
     const errorCount = (callErrorCounts.get(CallSid) || 0) + 1;
